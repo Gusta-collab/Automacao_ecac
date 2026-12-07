@@ -65,18 +65,31 @@ garantir_instancia_unica()
 # ─────────────────────────────────────────────────────────────────
 # CONFIGURAÇÕES — GERENCIADOR JSON
 # ─────────────────────────────────────────────────────────────────
-DIRETORIO_CONFIG = os.path.join(
-    os.environ.get("LOCALAPPDATA", os.path.expanduser("~")), "Automacao_Fiscal"
+_LOCAL_APPDATA = os.environ.get("LOCALAPPDATA") or os.path.join(
+    os.path.expanduser("~"), "AppData", "Local"
 )
+DIRETORIO_CONFIG = os.path.join(_LOCAL_APPDATA, "Automacao_Fiscal")
 ARQUIVO_CONFIG = os.path.join(DIRETORIO_CONFIG, "config.json")
+
+
+def normalizar_caminho_configurado(valor, vazio=""):
+    """Expande variáveis do Windows e transforma o caminho em absoluto.
+
+    Configurações antigas podem conter literalmente ``%USERPROFILE%`` ou
+    ``%LOCALAPPDATA%``. Se esse texto for passado diretamente a ``os.path.join``,
+    o Windows cria uma pasta com o nome da variável dentro do projeto.
+    """
+    texto = str(valor or "").strip()
+    if not texto:
+        return vazio
+    expandido = os.path.expandvars(os.path.expanduser(texto))
+    return os.path.abspath(os.path.normpath(expandido))
 
 
 def carregar_config():
     """Carrega configurações salvas ou aplica os padrões."""
     pasta_temp_padrao = os.path.join(
-        os.environ.get("LOCALAPPDATA", os.path.expanduser("~")),
-        "Automacao_Fiscal",
-        "temp_downloads",
+        _LOCAL_APPDATA, "Automacao_Fiscal", "temp_downloads"
     )
 
     config_padrao = {
@@ -93,6 +106,18 @@ def carregar_config():
         except Exception:
             pass
 
+    # Normaliza também arquivos criados por versões anteriores.
+    config_padrao["pasta_temp"] = normalizar_caminho_configurado(
+        config_padrao.get("pasta_temp"), pasta_temp_padrao
+    )
+    config_padrao["caminho_copypasta"] = normalizar_caminho_configurado(
+        config_padrao.get("caminho_copypasta")
+    )
+    config_padrao["pasta_padrao_clientes"] = normalizar_caminho_configurado(
+        config_padrao.get("pasta_padrao_clientes")
+    )
+    config_padrao["versao_config"] = 3
+
     os.makedirs(config_padrao["pasta_temp"], exist_ok=True)
     try:
         subprocess.run(["attrib", "+H", config_padrao["pasta_temp"]], check=False)
@@ -104,6 +129,16 @@ def carregar_config():
 
 def salvar_config(novas_configs):
     """Salva configurações no arquivo oculto."""
+    novas_configs = dict(novas_configs)
+    novas_configs["pasta_temp"] = normalizar_caminho_configurado(
+        novas_configs.get("pasta_temp")
+    )
+    novas_configs["caminho_copypasta"] = normalizar_caminho_configurado(
+        novas_configs.get("caminho_copypasta")
+    )
+    novas_configs["pasta_padrao_clientes"] = normalizar_caminho_configurado(
+        novas_configs.get("pasta_padrao_clientes")
+    )
     pasta_destino = os.path.dirname(ARQUIVO_CONFIG)
     os.makedirs(pasta_destino, exist_ok=True)
     try:
@@ -116,6 +151,8 @@ def salvar_config(novas_configs):
 
 
 CONFIG_APP = carregar_config()
+# Persiste a migração de caminhos antigos sem gravar nada na pasta do programa.
+salvar_config(CONFIG_APP)
 
 # ─────────────────────────────────────────────────────────────────
 # CONSTANTES E DICIONÁRIOS
@@ -169,9 +206,9 @@ if not os.path.exists(CHROME_EXE):
     )
 
 pasta_cliente = None
+criacao_pasta_em_andamento = False
 driver_global = None
 deve_parar = False
-cnpj_atual = ""
 ocupado_capturando = False
 keep_alive_ativo = False
 data_abertura_atual = "Não informada"
@@ -179,16 +216,8 @@ data_fim_simples_global = None
 
 tipos_perdcomp_selecionados = {}
 modulos_selecionados_vars = {}
-MODULOS_CAPTACAO_LOCAL = ("DCTF Normal", "PER/DCOMP", "PGDAS", "DCTF-Web")
+MODULOS_CAPTACAO_LOCAL = ("DCTF Normal", "PER/DCOMP", "PGDAS", "DCTF-Web", "DARF")
 
-
-class SemProcuracaoError(RuntimeError):
-    """Indica que o certificado não possui procuração para o CNPJ consultado."""
-
-    def __init__(self, cnpj, mensagem):
-        super().__init__(mensagem)
-        self.cnpj = cnpj
-        self.mensagem = mensagem
 
 root: Any = None
 entry_nome_cliente: Any = None
@@ -198,10 +227,7 @@ btn_iniciar: Any = None
 btn_reiniciar: Any = None
 txt_log: Any = None
 label_status: Any = None
-lote_cnpjs = []
-lote_em_andamento = False
-ARQUIVO_PROGRESSO_LOTE = "progresso_lote.json"
-ARQUIVO_LOTE_CNPJ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "LOTE CNPJ.txt")
+execucao_em_andamento = False
 
 EXT_DOWNLOAD_INCOMPLETO = (".crdownload", ".tmp")
 ARQUIVOS_IGNORADOS_TEMP = {"desktop.ini", "thumbs.db"}
@@ -1965,6 +1991,86 @@ def processar_pgdas(driver, pasta_temp, tipo_declaracao="PGDAS"):
 # ─────────────────────────────────────────────────────────────────
 # MÓDULO 5: DARF
 # ─────────────────────────────────────────────────────────────────
+def navegar_para_darf(driver):
+    """Abre a Consulta Comprovante de Pagamento (DARF/DAS) pelo menu do e-CAC."""
+    log("Navegando para a Consulta de Pagamentos (DARF)...")
+    try:
+        driver.switch_to.default_content()
+
+        # Se a tela de pesquisa já estiver aberta em alguma aba, apenas foca
+        aba_pre_aberta = None
+        for aba in driver.window_handles:
+            driver.switch_to.window(aba)
+            if driver.find_elements(By.XPATH, "//span[text()='Tipo de documento']"):
+                log("✔ Tela de pesquisa do DARF já estava aberta.")
+                return True
+            # Guia pré-aberta no serviço de pagamentos (ex.: tela de autenticação)
+            if "servicos.receitafederal.gov.br" in driver.current_url:
+                aba_pre_aberta = aba
+
+        if aba_pre_aberta:
+            driver.switch_to.window(aba_pre_aberta)
+            log("✔ Guia da consulta de pagamentos já estava aberta; usando-a.")
+            return _aguardar_painel_darf(driver)
+
+        espera = WebDriverWait(driver, 15)
+        try:
+            menu = espera.until(
+                EC.element_to_be_clickable(
+                    (By.XPATH, "//a[contains(normalize-space(.), 'Pagamentos e Parcelamentos')]")
+                )
+            )
+            try:
+                menu.click()
+            except Exception:
+                driver.execute_script("arguments[0].click();", menu)
+            pausa(1.5, 2.5)
+        except Exception:
+            pass  # menu pode já estar aberto
+
+        abas_antes = driver.window_handles
+        link = espera.until(
+            EC.element_to_be_clickable(
+                (By.XPATH, "//a[contains(text(), 'Consulta Comprovante de Pagamento')]")
+            )
+        )
+        pausa(0.8, 1.5)
+        try:
+            link.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", link)
+
+        log("Aguardando a abertura da consulta de pagamentos...")
+        try:
+            espera.until(EC.new_window_is_opened(abas_antes))
+            nova = [a for a in driver.window_handles if a not in abas_antes][0]
+            driver.switch_to.window(nova)
+            log("✔ Nova guia da consulta de pagamentos focada.")
+        except Exception:
+            pass  # pode ter navegado na mesma aba
+
+        # Dá tempo para a página de autenticação carregar por completo
+        pausa(3.0, 5.0)
+
+        return _aguardar_painel_darf(driver)
+    except Exception as e:
+        log(f"Erro na navegação do DARF: {e}")
+        return False
+
+
+def _aguardar_painel_darf(driver):
+    """Espera a tela de pesquisa do DARF."""
+    limite = time.time() + 180
+    while time.time() < limite:
+        verificar_parada()
+        driver.switch_to.default_content()
+        if driver.find_elements(By.XPATH, "//span[text()='Tipo de documento']"):
+            log("✔ Tela de pesquisa do DARF carregada.")
+            return True
+        time.sleep(1)
+    return False
+
+
 def limpar_darfs_obsoletos(pasta_darf, codigo, nomes_atuais):
     prefixo = f"{codigo} - ".lower()
     manter = {n.lower() for n in nomes_atuais}
@@ -2299,7 +2405,7 @@ def normalizar_nome(texto):
 
 
 def consultar_cnpj_api(cnpj):
-    """Consulta os dados do CNPJ do lote sem depender da interface."""
+    """Consulta os dados públicos do CNPJ informado."""
     cnpj_limpo = normalizar_cnpj(cnpj)
     if not cnpj_limpo:
         raise ValueError(f"CNPJ inválido para consulta: {cnpj}")
@@ -2542,47 +2648,78 @@ def executar_fechamento_rar_ma():
 
 
 def criar_nova_pasta():
-    global pasta_cliente, cnpj_atual
+    global pasta_cliente, criacao_pasta_em_andamento
+    if criacao_pasta_em_andamento:
+        return
     nome_cliente = entry_nome_cliente.get().strip()
     if not nome_cliente:
         messagebox.showwarning("Atenção", "Preencha o Nome do cliente.")
         return
 
-    pasta_base = CONFIG_APP.get("pasta_padrao_clientes") or os.path.join(
+    pasta_base = normalizar_caminho_configurado(
+        CONFIG_APP.get("pasta_padrao_clientes")
+    ) or os.path.join(
         os.path.dirname(os.path.abspath(__file__)), "CLIENTES"
     )
-    os.makedirs(pasta_base, exist_ok=True)
-
-    pasta_cliente = os.path.join(pasta_base, nome_pasta_cliente(nome_cliente, "").rstrip("_"))
-    cnpj_atual = ""
+    caminho_cliente = os.path.join(
+        pasta_base, nome_pasta_cliente(nome_cliente, "").rstrip("_")
+    )
+    criacao_pasta_em_andamento = True
+    label_pasta.configure(text="Criando pasta...", text_color="orange")
+    btn_iniciar.configure(state="disabled")
 
     def processo_criacao():
-        caminho_copy = CONFIG_APP.get("caminho_copypasta", "")
-        if caminho_copy and os.path.exists(caminho_copy):
-            try:
-                shutil.copytree(caminho_copy, pasta_cliente, dirs_exist_ok=True)
-            except Exception as e:
-                log(f"Erro ao copiar estrutura: {e}")
-        else:
-            os.makedirs(pasta_cliente, exist_ok=True)
-            log(f"Pasta do cliente criada em: {pasta_cliente}")
-        criar_pastas_speds(pasta_cliente)
-        atualizar_relatorio(pasta_cliente)
+        try:
+            os.makedirs(caminho_cliente, exist_ok=True)
+            caminho_copy = normalizar_caminho_configurado(
+                CONFIG_APP.get("caminho_copypasta", "")
+            )
+            if caminho_copy and os.path.isdir(caminho_copy):
+                shutil.copytree(caminho_copy, caminho_cliente, dirs_exist_ok=True)
+            criar_pastas_speds(caminho_cliente)
+            atualizar_relatorio(caminho_cliente)
+        except Exception as erro:
+            log(f"Erro ao criar a pasta do cliente: {erro}")
 
-        root.after(
-            0,
-            lambda: label_pasta.configure(
-                text=f"✔  {os.path.basename(pasta_cliente)}", text_color="green"
-            ),
-        )
-        root.after(0, lambda: btn_abrir_chrome.configure(state="normal"))
-        root.after(0, lambda: btn_iniciar.configure(state="normal"))
+            def falha(erro=erro):
+                global criacao_pasta_em_andamento
+                criacao_pasta_em_andamento = False
+                if pasta_cliente and os.path.isdir(pasta_cliente):
+                    label_pasta.configure(
+                        text=f"✔  {os.path.basename(pasta_cliente)}", text_color="green"
+                    )
+                    btn_iniciar.configure(state="normal")
+                else:
+                    label_pasta.configure(
+                        text="● Nenhuma pasta vinculada", text_color=TXT_MUTED
+                    )
+                messagebox.showerror("Cliente", f"Não foi possível criar a pasta:\n{erro}")
+
+            root.after(0, falha)
+            return
+
+        def concluir():
+            global pasta_cliente, criacao_pasta_em_andamento
+            pasta_cliente = caminho_cliente
+            root.pasta_cliente = caminho_cliente
+            criacao_pasta_em_andamento = False
+            label_pasta.configure(
+                text=f"✔  {os.path.basename(caminho_cliente)}", text_color="green"
+            )
+            btn_abrir_chrome.configure(state="normal")
+            btn_iniciar.configure(state="normal")
+            log(f"Pasta do cliente pronta em: {caminho_cliente}")
+
+        root.after(0, concluir)
 
     threading.Thread(target=processo_criacao, daemon=True).start()
 
 
 def selecionar_pasta_existente():
     global pasta_cliente
+    if criacao_pasta_em_andamento:
+        messagebox.showinfo("Cliente", "Aguarde a criação da pasta terminar.")
+        return
     pasta_base = filedialog.askdirectory(title="Selecione a pasta do cliente")
     if pasta_base:
         pasta_cliente = pasta_base
@@ -2655,6 +2792,231 @@ def agrupar_faltantes(meses_sucesso):
     ]
 
 
+def trocar_procuracao_ecac(driver, cnpj):
+    """Troca o contribuinte representado nas telas abertas da Receita.
+
+    Faz a troca na Home do e-CAC clássico (btnPerfil → Alterar perfil de
+    acesso) e/ou no portal de serviços (avatar → Representar), conforme as
+    guias que estiverem abertas. Retorna True se trocou em pelo menos uma.
+    """
+    cnpj_limpo = re.sub(r"\D", "", cnpj or "")
+    if len(cnpj_limpo) not in (11, 14):
+        log("CNPJ/CPF inválido para troca de procuração.")
+        return False
+
+    tem_ecac = False
+    tem_portal = False
+    try:
+        for aba in driver.window_handles:
+            driver.switch_to.window(aba)
+            url = driver.current_url
+            if HOST_ECAC in url:
+                tem_ecac = True
+            elif "servicos.receitafederal.gov.br" in url:
+                tem_portal = True
+    except Exception:
+        pass
+
+    if not tem_ecac and not tem_portal:
+        log("Nenhuma guia do e-CAC ou do portal de serviços aberta; "
+            "abra o e-CAC antes de trocar a procuração.")
+        return False
+
+    sucesso = False
+    if tem_ecac:
+        sucesso = _trocar_procuracao_home_ecac(driver, cnpj_limpo) or sucesso
+    if tem_portal:
+        sucesso = _trocar_procuracao_portal(driver, cnpj_limpo) or sucesso
+    return sucesso
+
+
+def _trocar_procuracao_home_ecac(driver, cnpj_limpo):
+    """Troca o perfil de acesso na Home do e-CAC clássico (btnPerfil)."""
+    try:
+        if not focar_aba_principal_ecac(driver):
+            raise RuntimeError("Guia principal do e-CAC não encontrada.")
+        driver.switch_to.default_content()
+        espera = WebDriverWait(driver, 20)
+
+        log(f"e-CAC: trocando o perfil de acesso para {cnpj_limpo}...")
+        btn_perfil = espera.until(EC.element_to_be_clickable((By.ID, "btnPerfil")))
+        try:
+            btn_perfil.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", btn_perfil)
+        pausa(1.0, 2.0)
+
+        # Campo do procurador: txtNIPapel2 (CNPJ) / txtNIPapel1 (CPF)
+        id_campo = "txtNIPapel2" if len(cnpj_limpo) == 14 else "txtNIPapel1"
+        campo = None
+        for seletor in (
+            (By.ID, id_campo),
+            (By.CSS_SELECTOR, f"input[name='{id_campo}']"),
+            (By.XPATH, "//input[contains(@id, 'NIPapel') and not(@type='hidden')]"),
+        ):
+            try:
+                campo = WebDriverWait(driver, 6).until(
+                    EC.visibility_of_element_located(seletor)
+                )
+                break
+            except Exception:
+                continue
+        if campo is None:
+            raise RuntimeError("Campo do procurador não encontrado no painel de perfil.")
+
+        campo.click()
+        campo.clear()
+        for digito in cnpj_limpo:
+            campo.send_keys(digito)
+            time.sleep(random.uniform(0.05, 0.15))
+        pausa(0.5, 1.0)
+
+        pagina_anterior = driver.find_element(By.TAG_NAME, "html")
+        botao = None
+        for seletor in (
+            (By.ID, "btnAlterar"),
+            (By.XPATH, "//input[@type='submit' and contains(@value, 'Alterar')]"),
+            (By.XPATH, "//button[contains(normalize-space(.), 'Alterar')]"),
+            (By.XPATH, "//a[contains(normalize-space(.), 'Alterar')]"),
+        ):
+            try:
+                candidato = driver.find_element(*seletor)
+                if candidato.is_displayed():
+                    botao = candidato
+                    break
+            except Exception:
+                continue
+        if botao is None:
+            raise RuntimeError("Botão 'Alterar' do perfil de acesso não encontrado.")
+        try:
+            botao.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", botao)
+
+        espera.until(EC.staleness_of(pagina_anterior))
+        espera.until(lambda d: d.execute_script("return document.readyState") == "complete")
+        pausa(1.5, 2.5)
+
+        driver.switch_to.default_content()
+        try:
+            perfil = driver.find_element(By.ID, "informacao-perfil").text
+        except Exception:
+            perfil = ""
+        if cnpj_limpo[:8] in re.sub(r"\D", "", perfil):
+            log(f"✔ e-CAC: perfil de acesso alterado para {cnpj_limpo}.")
+            return True
+        log("⚠ e-CAC: a troca foi enviada, mas não confirmei o novo contribuinte "
+            "no perfil. Verifique se a procuração está ativa para esse documento.")
+        return True
+    except Exception as erro:
+        log(f"e-CAC: falha ao trocar o perfil de acesso: {erro}")
+        return False
+
+
+def _trocar_procuracao_portal(driver, cnpj_limpo):
+    """Troca a representação no portal de serviços da Receita (DARF).
+
+    Clica no avatar, digita o CPF/CNPJ em #input-representar-cpfcnpj,
+    escolhe "Procurador" no ng-select e clica em "Representar".
+    """
+    try:
+        aba_portal = None
+        for aba in driver.window_handles:
+            driver.switch_to.window(aba)
+            if "servicos.receitafederal.gov.br" in driver.current_url:
+                aba_portal = aba
+                break
+        if aba_portal is None:
+            raise RuntimeError("Guia do portal de serviços não encontrada.")
+        driver.switch_to.default_content()
+        espera = WebDriverWait(driver, 20)
+
+        log(f"Portal de serviços: trocando a representação para {cnpj_limpo}...")
+
+        # 1) Abre o menu do avatar
+        avatar = espera.until(
+            EC.element_to_be_clickable((By.ID, "avatar-dropdown-trigger"))
+        )
+        try:
+            avatar.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", avatar)
+        pausa(1.0, 2.0)
+
+        # 2) Digita o CPF/CNPJ no campo de representação
+        campo = espera.until(
+            EC.visibility_of_element_located((By.ID, "input-representar-cpfcnpj"))
+        )
+        campo.click()
+        campo.clear()
+        for digito in cnpj_limpo:
+            campo.send_keys(digito)
+            time.sleep(random.uniform(0.05, 0.15))
+        pausa(1.0, 2.0)
+
+        # 3) Seleciona o perfil "Procurador" no ng-select
+        xpath_opcao = (
+            "//div[contains(@class, 'ng-option')]"
+            "//span[contains(@class, 'ng-option-label') and normalize-space(.)='Procurador']"
+        )
+        opcao = None
+        try:
+            opcao = WebDriverWait(driver, 5).until(
+                EC.element_to_be_clickable((By.XPATH, xpath_opcao))
+            )
+        except Exception:
+            # Painel de opções ainda fechado: abre o ng-select
+            try:
+                seletor_perfil = driver.find_element(
+                    By.CSS_SELECTOR, "ng-select .ng-select-container"
+                )
+                seletor_perfil.click()
+            except Exception:
+                driver.execute_script(
+                    "const s = document.querySelector('ng-select');"
+                    "if (s) s.dispatchEvent(new MouseEvent('mousedown', {bubbles: true}));"
+                )
+            opcao = espera.until(EC.element_to_be_clickable((By.XPATH, xpath_opcao)))
+        try:
+            opcao.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", opcao)
+        pausa(0.8, 1.5)
+
+        # 4) Clica em "Representar"
+        botao = espera.until(
+            EC.element_to_be_clickable((
+                By.XPATH,
+                "//button[@type='submit' and contains(normalize-space(.), 'Representar')]",
+            ))
+        )
+        try:
+            botao.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", botao)
+
+        # 5) Confirma a troca pelo documento exibido no avatar
+        log("Aguardando a confirmação da troca de contribuinte...")
+        limite = time.time() + 30
+        while time.time() < limite:
+            time.sleep(1)
+            try:
+                texto_avatar = driver.find_element(
+                    By.ID, "avatar-dropdown-trigger"
+                ).text
+                if cnpj_limpo[:8] in re.sub(r"\D", "", texto_avatar):
+                    log(f"✔ Portal: agora representando {cnpj_limpo}.")
+                    return True
+            except Exception:
+                pass  # página pode estar recarregando
+        log("⚠ Portal: a troca foi enviada, mas não confirmei o novo contribuinte "
+            "no avatar. Verifique se a representação está ativa.")
+        return True
+    except Exception as erro:
+        log(f"Portal de serviços: falha ao trocar a representação: {erro}")
+        return False
+
+
 def retornar_home_ecac(driver, obrigatorio=False):
     """Clica na Home da guia principal e confirma o carregamento do portal."""
     try:
@@ -2678,16 +3040,16 @@ def retornar_home_ecac(driver, obrigatorio=False):
         return True
     except Exception as erro:
         if obrigatorio:
-            raise RuntimeError("Não foi possível confirmar a Home do e-CAC; início do lote bloqueado.") from erro
+            raise RuntimeError("Não foi possível confirmar a Home do e-CAC.") from erro
         log("⚠ Não foi possível retornar ao Home do e-CAC automaticamente.")
         return False
 
 # ─────────────────────────────────────────────────────────────────
-# ORQUESTRADOR MULTI-MÓDULOS E LOTE NOTURNO
+# ORQUESTRADOR DE MÓDULOS PARA A PASTA SELECIONADA
 # ─────────────────────────────────────────────────────────────────
 def _iniciar_automacao_modulo(tipo_selecionado=None, pasta_alvo=None):
     """Inicia o fluxo principal de automação (Sem pop-ups, com retorno ao Home e trava Anti-Timeout)."""
-    global driver_global, deve_parar, automacao_em_andamento, pasta_cliente, cnpj_atual
+    global driver_global, deve_parar, automacao_em_andamento, pasta_cliente
     global root, btn_iniciar, btn_abrir_chrome, btn_reiniciar, tipos_perdcomp_selecionados
 
     automacao_em_andamento = True  # Bloqueia o anti-timeout durante a captura.
@@ -2706,7 +3068,7 @@ def _iniciar_automacao_modulo(tipo_selecionado=None, pasta_alvo=None):
         status("Conectando...", "orange")
 
         if driver_global is None:
-            raise RuntimeError("Chrome não conectado. Abra e autentique o e-CAC antes do lote.")
+            raise RuntimeError("Chrome não conectado. Abra e autentique o e-CAC antes de iniciar.")
 
         driver = driver_global
 
@@ -2761,7 +3123,8 @@ def _iniciar_automacao_modulo(tipo_selecionado=None, pasta_alvo=None):
             total_baixados, meses_sucesso = processar_pgdas(driver, pasta_temp, tipo_selecionado)
 
         elif tipo_selecionado == "DARF":
-            log("Navegue manualmente até o painel de pesquisa do DARF na tela do Sicalc Web / eCAC.")
+            if not navegar_para_darf(driver):
+                log("Navegação automática falhou. Navegue manualmente até o painel de pesquisa do DARF.")
             total_baixados, meses_sucesso = processar_darf(driver, pasta_temp, tipo_selecionado)
 
         # =====================================================================
@@ -2855,22 +3218,14 @@ def _iniciar_automacao_modulo(tipo_selecionado=None, pasta_alvo=None):
                 pass
 
             
-def iniciar_automacao(modulos_escolhidos=None, pasta_alvo=None):
-    """Executa os módulos selecionados em sequência para um cliente."""
-    modulos_escolhidos = modulos_escolhidos or MODULOS_CAPTACAO_LOCAL
+def iniciar_automacao(modulos_escolhidos, pasta_alvo):
+    """Executa os módulos escolhidos na pasta selecionada."""
     for modulo in modulos_escolhidos:
         verificar_parada()
-        _iniciar_automacao_modulo(modulo, pasta_alvo)
-
-
-def consultar_nome_empresa(cnpj, dados=None):
-    if dados is None:
-        dados = consultar_cnpj_api(cnpj)
-    empresa = dados.get("company") or {}
-    nome = empresa.get("name") or dados.get("name") or dados.get("alias")
-    if not nome:
-        raise ValueError(f"Consulta sem razão social para {cnpj}")
-    return str(nome).strip()
+        try:
+            _iniciar_automacao_modulo(modulo, pasta_alvo)
+        except DctfIndisponivel:
+            log("DCTF indisponível; seguindo para o próximo módulo.")
 
 
 def nome_pasta_cliente(nome, cnpj):
@@ -2878,301 +3233,45 @@ def nome_pasta_cliente(nome, cnpj):
     return f"{nome_seguro[:90] or 'Empresa'}_{cnpj}"
 
 
-def _clicar_visivel(driver, xpath, timeout=15):
-    elemento = WebDriverWait(driver, timeout, ignored_exceptions=(StaleElementReferenceException,)).until(
-        EC.element_to_be_clickable((By.XPATH, xpath))
-    )
-    elemento.click()
-    return elemento
-
-
-def _fechar_dialogo_perfil(driver):
-    """Fecha o modal preservando o formulário para a próxima troca de CNPJ."""
-    try:
-        driver.execute_script("""
-            const dialog = document.querySelector('#perfilAcesso');
-            if (dialog && window.jQuery) {
-                try { $(dialog).dialog('close'); } catch (e) {}
-            }
-        """)
-    except Exception:
-        pass
-
-
-def trocar_procuracao(driver, cnpj):
-    """Altera o perfil no e-CAC e confirma o CNPJ exibido como perfil ativo."""
-    if not focar_aba_principal_ecac(driver):
-        raise RuntimeError("Guia principal do e-CAC não encontrada.")
-    driver.switch_to.default_content()
-    esperado = normalizar_cnpj(cnpj)
-    if not esperado:
-        raise ValueError(f"CNPJ inválido: {cnpj}")
-
-    def linhas_perfil(d):
-        return [el.text.strip() for el in d.find_elements(
-            By.CSS_SELECTOR, "#informacao-perfil span"
-        ) if el.is_displayed() and el.text.strip()]
-
-    linhas = WebDriverWait(driver, 15, ignored_exceptions=(StaleElementReferenceException,)).until(linhas_perfil)
-    titular = next((linha for linha in linhas if linha.lower().startswith("titular")), "")
-    if not titular or "certificado" not in titular.lower():
-        raise RuntimeError("Certificado não confirmado no titular do e-CAC; download bloqueado.")
-    log("Certificado confirmado no e-CAC.")
-
-    def procuracao_ativa(linhas):
-        for linha in linhas:
-            if re.match(r"^procurador\s+de\s*:", linha, re.IGNORECASE):
-                parte = linha.split(":", 1)[1].strip().split(" - ", 1)[0]
-                if re.sub(r"\D", "", parte) == esperado:
-                    return linha
-        return None
-
-    perfil_antes = driver.find_element(By.ID, "informacao-perfil")
-    ja_estava_ativo = bool(procuracao_ativa(linhas))
-    if ja_estava_ativo:
-        log(f"CNPJ {esperado} já aparecia no perfil; solicitando nova alteração antes da captação.")
-    _fechar_dialogo_perfil(driver)
-    _clicar_visivel(driver, "//a[contains(., 'Alterar perfil de acesso')] | //button[contains(., 'Alterar perfil de acesso')]")
-    modal = WebDriverWait(driver, 15).until(EC.visibility_of_element_located((By.ID, "perfilAcesso")))
-    rotulo = WebDriverWait(driver, 15).until(EC.presence_of_element_located((
-        By.XPATH, "//*[contains(normalize-space(.), 'Procurador de pessoa jurídica - CNPJ') and not(*)]"
-    )))
-    campo = driver.execute_script("""
-        const label = arguments[0];
-        const id = label.getAttribute('for');
-        if (id) return document.getElementById(id);
-        const area = label.closest('tr, div, fieldset');
-        return area && area.querySelector('input[type=text], input:not([type])');
-    """, rotulo)
-    if campo is None:
-        raise RuntimeError("Campo de CNPJ do procurador não encontrado.")
-    campo.clear()
-    campo.send_keys(cnpj)
-    botao = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((
-        By.CSS_SELECTOR, "#formPJ input[type='button'][value='Alterar']"
-    )))
-    botao.click()
-    def perfil_confirmado(d):
-        d.switch_to.default_content()
-        atual = procuracao_ativa(linhas_perfil(d))
-        if atual:
-            if not ja_estava_ativo or EC.staleness_of(perfil_antes)(d):
-                return atual
-        for aviso in d.find_elements(By.CSS_SELECTOR, ".mensagemErro"):
-            if aviso.is_displayed() and aviso.text.strip():
-                mensagem = aviso.text.strip()
-                if "não existe procuração eletrônica" in mensagem.lower():
-                    raise SemProcuracaoError(esperado, mensagem)
-                raise RuntimeError(f"e-CAC recusou a alteração de perfil: {mensagem}")
-        return False
-    try:
-        perfil = WebDriverWait(driver, 20, ignored_exceptions=(StaleElementReferenceException,)).until(perfil_confirmado)
-    except SemProcuracaoError:
-        _fechar_dialogo_perfil(driver)
-        raise
-    except TimeoutException as erro:
-        raise RuntimeError(f"Não foi possível confirmar o perfil ativo {cnpj}; download bloqueado.") from erro
-    _fechar_dialogo_perfil(driver)
-    log(f"Procuração confirmada: {perfil}")
-
-
 def normalizar_cnpj(valor):
     cnpj = re.sub(r"\D", "", str(valor or ""))
     return cnpj if len(cnpj) == 14 else ""
 
 
-def carregar_lote_cnpjs(caminho):
-    """Lê um CNPJ por linha em TXT, com ou sem pontuação."""
-    if os.path.splitext(caminho)[1].lower() != ".txt":
-        raise ValueError("Selecione um arquivo TXT.")
-    registros = []
-    with open(caminho, "r", encoding="utf-8-sig") as arquivo:
-        for numero, linha in enumerate(arquivo, 1):
-            valor = linha.strip()
-            if not valor or valor.startswith("#") or valor.lower() == "cnpj":
-                continue
-            cnpj = normalizar_cnpj(valor)
-            if not cnpj:
-                raise ValueError(f"CNPJ inválido na linha {numero}: {valor}")
-            registros.append((cnpj, ""))
-    unicos = []
-    vistos = set()
-    for cnpj, nome in registros:
-        if cnpj not in vistos:
-            vistos.add(cnpj)
-            unicos.append(cnpj)
-    return unicos
-
-
-def preparar_lote_cnpjs():
-    """Relê o TXT do projeto sempre que o usuário inicia uma execução."""
-    try:
-        registros = carregar_lote_cnpjs(ARQUIVO_LOTE_CNPJ)
-        if not registros:
-            raise ValueError("O arquivo LOTE CNPJ.txt não contém CNPJs.")
-        base = CONFIG_APP.get("pasta_padrao_clientes") or os.path.join(
-            os.path.dirname(ARQUIVO_LOTE_CNPJ), "CLIENTES"
-        )
-        os.makedirs(base, exist_ok=True)
-        global lote_cnpjs
-        lote_cnpjs = [(cnpj, base) for cnpj in registros]
-        log(f"TXT atualizado: {len(lote_cnpjs)} CNPJ(s). Destino: {base}")
-        status(f"Lote pronto: {len(lote_cnpjs)} CNPJ(s)", "green")
-        return True
-    except Exception as erro:
-        log(f"Não foi possível carregar {ARQUIVO_LOTE_CNPJ}: {erro}")
-        messagebox.showerror("Lote inválido", f"Confira o arquivo LOTE CNPJ.txt na raiz do projeto.\n\n{erro}")
-        return False
-
-
-def registrar_sem_procuracao(cnpj, base, mensagem):
-    """Cria a pasta do cliente e registra o motivo para auditoria manual."""
-    try:
-        dados = consultar_cnpj_api(cnpj)
-        nome = consultar_nome_empresa(cnpj, dados)
-    except Exception:
-        nome = f"CLIENTE_SEM_PROCURACAO_{cnpj}"
-    pasta = os.path.join(base, nome_pasta_cliente(nome, cnpj))
-    os.makedirs(pasta, exist_ok=True)
-    caminho_aviso = os.path.join(pasta, "AVISO_SEM_PROCURACAO.txt")
-    conteudo = (
-        "CAPTACAO NAO REALIZADA\n"
-        "=======================\n\n"
-        f"CNPJ: {cnpj}\n"
-        "Motivo: o certificado utilizado não possui procuração eletrônica para este cliente.\n\n"
-        f"Mensagem retornada pelo e-CAC:\n{mensagem}\n\n"
-        f"Registrado em: {datetime.datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n"
-    )
-    with open(caminho_aviso, "w", encoding="utf-8") as arquivo:
-        arquivo.write(conteudo)
-    log(f"Aviso de procuração salvo em: {caminho_aviso}")
-    return pasta
-
-
-def preparar_cliente_captacao(driver, cnpj, base):
-    """Prepara cada cliente na ordem Home, procuração, consulta e relatório."""
-    log(f"[{cnpj}] Etapa 1/4: retornando à Home.")
-    retornar_home_ecac(driver, obrigatorio=True)
-    verificar_parada()
-    log(f"[{cnpj}] Etapa 2/4: enviando e confirmando a procuração.")
-    trocar_procuracao(driver, cnpj)
-    verificar_parada()
-    log(f"[{cnpj}] Etapa 3/4: consultando os dados da empresa.")
-    dados = consultar_cnpj_api(cnpj)
-    nome = consultar_nome_empresa(cnpj, dados)
-    pasta = os.path.join(base, nome_pasta_cliente(nome, cnpj))
-    os.makedirs(pasta, exist_ok=True)
-    obter_pasta_documentos(pasta)
-    atualizar_relatorio(pasta)
-    atualizar_dados_cnpj_cliente(cnpj, pasta, dados)
-    verificar_parada()
-    log(f"[{cnpj}] Etapa 4/4: iniciando a sequência DCTF → PER/DCOMP → PGDAS.")
-    return nome, pasta
-
-
-def iniciar_lote():
-    global lote_em_andamento
-    if lote_em_andamento:
+def ao_clicar_iniciar():
+    global execucao_em_andamento, deve_parar
+    if execucao_em_andamento:
         return
-    if not lote_cnpjs:
-        messagebox.showwarning("Lote", "O arquivo LOTE CNPJ.txt não contém CNPJs para processar.")
+    if criacao_pasta_em_andamento:
+        messagebox.showinfo("Cliente", "Aguarde a criação da pasta terminar.")
+        return
+    if not pasta_cliente or not os.path.isdir(pasta_cliente):
+        messagebox.showwarning("Cliente", "Crie ou selecione a pasta do cliente antes de iniciar.")
         return
     escolhido = root.modulo_selecionado.get()
     modulos = MODULOS_CAPTACAO_LOCAL if escolhido == "Todos os módulos" else (escolhido,)
-    if driver_global is None:
-        messagebox.showwarning("Chrome", "Abra o Chrome, entre no e-CAC e depois inicie o lote.")
+    pasta_alvo = pasta_cliente
+    if not conectar_chrome_autenticado():
         return
-    global deve_parar
     deve_parar = False
-    lote_em_andamento = True
-    def executar():
-        global pasta_cliente, cnpj_atual, lote_em_andamento
-        caminho_estado = os.path.join(lote_cnpjs[0][1], ARQUIVO_PROGRESSO_LOTE)
-        falhas_lote = {}
-        concluidos_execucao = set()
-        try:
-            status("Preparando Home do e-CAC...", "orange")
-            retornar_home_ecac(driver_global, obrigatorio=True)
-            try:
-                with open(caminho_estado, encoding="utf-8") as arquivo:
-                    progresso = json.load(arquivo)
-            except (OSError, ValueError):
-                progresso = {}
-            while not deve_parar:
-                pendentes = [(cnpj, base) for cnpj, base in lote_cnpjs
-                             if cnpj not in falhas_lote
-                             and cnpj not in concluidos_execucao]
-                if not pendentes:
-                    if falhas_lote:
-                        status("Lote concluído com falhas", "orange")
-                        log(f"Lote finalizado com {len(falhas_lote)} CNPJ(s) pendente(s):")
-                        for cnpj_falha, motivo in falhas_lote.items():
-                            log(f"  {cnpj_falha}: {motivo}")
-                        log("Os módulos pendentes poderão ser tentados ao iniciar o lote novamente.")
-                    else:
-                        status("Lote concluído", "green")
-                        log("Lote concluído.")
-                    return
-                houve_sucesso = False
-                for indice, (cnpj, base) in enumerate(pendentes, 1):
-                    verificar_parada()
-                    if driver_global is None:
-                        raise RuntimeError("Chrome desconectado durante o lote.")
-                    try:
-                        log(f"[{indice}/{len(pendentes)}] Preparando CNPJ {cnpj}.")
-                        nome, pasta = preparar_cliente_captacao(driver_global, cnpj, base)
-                        log(f"[{indice}/{len(pendentes)}] {nome} ({cnpj})")
-                        cnpj_atual, pasta_cliente = cnpj, pasta
-                        # Cada execução começa pela DCTF, sem reutilizar conclusões antigas.
-                        progresso[cnpj] = []
-                        for modulo in modulos:
-                            verificar_parada()
-                            try:
-                                _iniciar_automacao_modulo(modulo, pasta)
-                            except DctfIndisponivel as erro:
-                                falhas_lote[cnpj] = str(erro)
-                                log(f"DCTF de {cnpj} pendente por indisponibilidade; seguindo para o próximo módulo.")
-                                retornar_home_ecac(driver_global, obrigatorio=True)
-                                continue
-                            progresso.setdefault(cnpj, []).append(modulo)
-                            temporario = caminho_estado + ".tmp"
-                            with open(temporario, "w", encoding="utf-8") as arquivo:
-                                json.dump(progresso, arquivo, indent=2, ensure_ascii=False)
-                            os.replace(temporario, caminho_estado)
-                            houve_sucesso = True
-                        concluidos_execucao.add(cnpj)
-                    except Exception as erro:
-                        log(f"Falha em {cnpj}: {erro}")
-                        if deve_parar:
-                            return
-                        if isinstance(erro, SemProcuracaoError):
-                            try:
-                                registrar_sem_procuracao(cnpj, base, erro.mensagem)
-                            except Exception as aviso_erro:
-                                log(f"Não foi possível salvar o aviso de procuração de {cnpj}: {aviso_erro}")
-                            falhas_lote[cnpj] = "Sem procuração eletrônica para o certificado utilizado."
-                            log(f"CNPJ {cnpj} sem procuração; seguindo para o próximo CNPJ.")
-                            continue
-                        falhas_lote[cnpj] = str(erro)
-                        log(f"CNPJ {cnpj} ficará pendente; seguindo para o próximo.")
-        except Exception as erro:
-            log(f"Lote interrompido: {erro}")
-            status("Lote interrompido", "red")
-        finally:
-            lote_em_andamento = False
-    threading.Thread(target=executar, daemon=True).start()
-
-
-def ao_clicar_iniciar():
-    if lote_em_andamento:
-        return
-    if not preparar_lote_cnpjs():
-        return
+    execucao_em_andamento = True
     txt_log.configure(state="normal")
     txt_log.delete("1.0", "end")
     txt_log.configure(state="disabled")
-    if conectar_chrome_autenticado():
-        iniciar_lote()
+
+    def executar():
+        global execucao_em_andamento
+        try:
+            iniciar_automacao(modulos, pasta_alvo)
+        except Exception as erro:
+            if not deve_parar:
+                log(f"Execução interrompida: {erro}")
+                status("Execução interrompida", "red")
+        finally:
+            execucao_em_andamento = False
+            root.after(0, lambda: btn_reiniciar.configure(state="disabled"))
+
+    threading.Thread(target=executar, daemon=True).start()
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -3278,7 +3377,7 @@ class InterfaceExclusivaECAC(ctk.CTk):
         tipos_perdcomp_selecionados = self.tipos_perdcomp_selecionados
         modulos_selecionados_vars = self.modulos_vars
         self.btn_abrir_chrome.configure(state="normal")
-        self.btn_iniciar.configure(state="normal")
+        self.btn_iniciar.configure(state="disabled")
         self.btn_reiniciar.configure(state="disabled")
 
     def _centralizar_janela(self, largura, altura):
@@ -3569,6 +3668,48 @@ class InterfaceExclusivaECAC(ctk.CTk):
         )
         self.btn_rar.grid(row=0, column=3, sticky="ew", padx=3)
 
+        self.btn_procuracao = ctk.CTkButton(
+            barra,
+            text="👤 Procuração",
+            height=36,
+            fg_color=BTN_NEUTRAL,
+            hover_color=BTN_NEUTRAL_HOVER,
+            text_color=TXT_PRIMARY,
+            font=FONT_SANS_BOLD,
+            corner_radius=6,
+            command=self._acao_trocar_procuracao,
+        )
+        self.btn_procuracao.grid(row=0, column=4, sticky="ew", padx=(6, 0))
+
+    def _acao_trocar_procuracao(self):
+        global driver_global
+        if execucao_em_andamento:
+            messagebox.showwarning(
+                "Procuração", "Aguarde a captação terminar antes de trocar a procuração."
+            )
+            return
+        if driver_global is None:
+            messagebox.showwarning(
+                "Procuração", "Conecte o Chrome e autentique o e-CAC antes de trocar a procuração."
+            )
+            return
+        dialogo = ctk.CTkInputDialog(
+            title="Trocar Procuração",
+            text="CNPJ (ou CPF) do contribuinte a representar:",
+        )
+        documento = (dialogo.get_input() or "").strip()
+        if not documento:
+            return
+        self.btn_procuracao.configure(state="disabled")
+
+        def executar():
+            try:
+                trocar_procuracao_ecac(driver_global, documento)
+            finally:
+                self.after(0, lambda: self.btn_procuracao.configure(state="normal"))
+
+        threading.Thread(target=executar, daemon=True).start()
+
 
     # ─────────────────────────────────────────────────────────────
     # SEÇÃO 04: REGISTRO DE ATIVIDADES
@@ -3618,14 +3759,14 @@ class InterfaceExclusivaECAC(ctk.CTk):
     def _abrir_janela_configuracao(self):
         janela_config = ctk.CTkToplevel(self)
         janela_config.title("Configurações do Sistema")
-        janela_config.geometry("560x430")
+        janela_config.geometry("560x605")
         janela_config.resizable(False, False)
         janela_config.transient(self)
         janela_config.grab_set()
         janela_config.configure(fg_color=BG_ROOT)
         janela_config.update_idletasks()
         x = int((janela_config.winfo_screenwidth() / 2) - (560 / 2))
-        y = int((janela_config.winfo_screenheight() / 2) - (430 / 2))
+        y = int((janela_config.winfo_screenheight() / 2) - (605 / 2))
         janela_config.geometry(f"+{x}+{y}")
 
         card = ctk.CTkFrame(
@@ -3725,16 +3866,16 @@ class InterfaceExclusivaECAC(ctk.CTk):
         novas_configuracoes = CONFIG_APP.copy()
         novas_configuracoes.update(
             {
-                "pasta_temp": pasta_temp,
-                "caminho_copypasta": copypasta,
-                "pasta_padrao_clientes": pasta_clientes,
+                "pasta_temp": normalizar_caminho_configurado(pasta_temp),
+                "caminho_copypasta": normalizar_caminho_configurado(copypasta),
+                "pasta_padrao_clientes": normalizar_caminho_configurado(pasta_clientes),
             }
         )
         try:
-            os.makedirs(pasta_temp, exist_ok=True)
+            os.makedirs(novas_configuracoes["pasta_temp"], exist_ok=True)
             salvar_config(novas_configuracoes)
         except OSError as erro:
-            log(f"Erro ao salvar configurações: {erro}")
+            messagebox.showerror("Configurações", str(erro), parent=janela_config)
             return
         CONFIG_APP.update(novas_configuracoes)
         janela_config.destroy()
@@ -3770,14 +3911,15 @@ class InterfaceExclusivaECAC(ctk.CTk):
             entry.insert(0, caminho)
 
     def _acao_criar_pasta(self):
-        global lote_cnpjs
-        lote_cnpjs = []
+        if execucao_em_andamento:
+            messagebox.showwarning("Cliente", "Aguarde a captação terminar antes de trocar de pasta.")
+            return
         criar_nova_pasta()
-        self.pasta_cliente = pasta_cliente
 
     def _acao_selecionar_pasta(self):
-        global lote_cnpjs
-        lote_cnpjs = []
+        if execucao_em_andamento:
+            messagebox.showwarning("Cliente", "Aguarde a captação terminar antes de trocar de pasta.")
+            return
         selecionar_pasta_existente()
         self.pasta_cliente = pasta_cliente
 
